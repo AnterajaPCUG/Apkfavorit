@@ -11,9 +11,12 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
+import android.graphics.YuvImage
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -53,6 +56,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -648,7 +652,7 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this, "Video tersimpan: $name", Toast.LENGTH_SHORT).show()
                         setStatus(
                             if (burnedOk) "Video + timestamp + peta + suara tersimpan: $name"
-                            else "Video + suara tersimpan (tanpa burn-in): $name"
+                            else "Video + suara tersimpan: $name"
                         )
                     }
                 } catch (ex: Exception) {
@@ -677,7 +681,7 @@ class MainActivity : AppCompatActivity() {
         var encoder: MediaCodec? = null
         var muxer: MediaMuxer? = null
         var imageReader: ImageReader? = null
-        var decoderSurface: Surface? = null
+        var readerThread: HandlerThread? = null
 
         return try {
             extractor.setDataSource(inputMp4.absolutePath)
@@ -726,17 +730,14 @@ class MainActivity : AppCompatActivity() {
 
             muxer = MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             var muxVideoTrack = -1
-            var muxAudioTrack = -1
-            if (audioTrackIdx >= 0 && audioFormat != null) {
-                muxAudioTrack = muxer.addTrack(audioFormat)
+            val muxAudioTrack = if (audioTrackIdx >= 0 && audioFormat != null) {
+                muxer.addTrack(audioFormat)
+            } else {
+                -1
             }
 
             imageReader = ImageReader.newInstance(srcW, srcH, ImageFormat.YUV_420_888, 2)
-            decoderSurface = Surface(SurfaceTexture(10).apply {
-                setDefaultBufferSize(srcW, srcH)
-            })
-
-            val readerThread = HandlerThread("BurnInReaderThread").apply { start() }
+            readerThread = HandlerThread("BurnInReaderThread").apply { start() }
             val readerHandler = Handler(readerThread.looper)
 
             var latestBitmap: Bitmap? = null
@@ -757,8 +758,7 @@ class MainActivity : AppCompatActivity() {
             }, readerHandler)
 
             decoder = MediaCodec.createDecoderByType(vMime)
-            val decOutputSurface = imageReader.surface
-            decoder.configure(vFmt, decOutputSurface, null, 0)
+            decoder.configure(vFmt, imageReader.surface, null, 0)
             decoder.start()
 
             extractor.selectTrack(videoTrackIdx)
@@ -790,29 +790,36 @@ class MainActivity : AppCompatActivity() {
 
                 val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 10_000L)
                 if (outIdx >= 0) {
-                    val render = bufferInfo.size > 0
-                    decoder.releaseOutputBuffer(outIdx, render)
+                    val shouldRender = bufferInfo.size > 0
+                    decoder.releaseOutputBuffer(outIdx, shouldRender)
 
-                    if (render) {
+                    if (shouldRender) {
                         Thread.sleep(15L)
-                        var frameBmp: Bitmap?
-                        synchronized(lock) {
-                            frameBmp = latestBitmap
+                        val takenBmp: Bitmap? = synchronized(lock) {
+                            val cur = latestBitmap
                             latestBitmap = null
+                            cur
                         }
-                        if (frameBmp != null) {
-                            val oriented = rotateBitmapIfNeeded(frameBmp, rotation)
-                            if (oriented !== frameBmp) frameBmp.recycle()
+                        if (takenBmp != null) {
+                            val oriented: Bitmap = rotateBitmapIfNeeded(takenBmp, rotation)
+                            if (oriented !== takenBmp && !takenBmp.isRecycled) {
+                                takenBmp.recycle()
+                            }
 
+                            var scaled: Bitmap? = null
                             val canvas = encoderInputSurface.lockCanvas(null)
                             try {
-                                val scaled = Bitmap.createScaledBitmap(oriented, outW, outH, true)
+                                scaled = Bitmap.createScaledBitmap(oriented, outW, outH, true)
                                 canvas.drawBitmap(scaled, 0f, 0f, drawPaint)
-                                if (scaled !== oriented) scaled.recycle()
                                 canvas.drawBitmap(overlayBitmap, 0f, 0f, drawPaint)
                             } finally {
                                 encoderInputSurface.unlockCanvasAndPost(canvas)
-                                if (!oriented.isRecycled) oriented.recycle()
+                                if (scaled != null && scaled !== oriented && !scaled.isRecycled) {
+                                    scaled.recycle()
+                                }
+                                if (!oriented.isRecycled) {
+                                    oriented.recycle()
+                                }
                             }
 
                             drainEncoder(
@@ -856,7 +863,6 @@ class MainActivity : AppCompatActivity() {
                 endOfStream = true
             )
 
-            // Salin trek audio mikrofon asli tanpa di-encode ulang agar suara utuh
             if (audioTrackIdx >= 0 && muxStarted && muxAudioTrack >= 0) {
                 extractor.unselectTrack(videoTrackIdx)
                 extractor.selectTrack(audioTrackIdx)
@@ -880,15 +886,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            overlayBitmap.recycle()
+            if (!overlayBitmap.isRecycled) overlayBitmap.recycle()
             synchronized(lock) {
                 latestBitmap?.recycle()
                 latestBitmap = null
             }
-            readerThread.quitSafely()
             true
         } catch (ex: Exception) {
-            Log.e("MainActivity", "Burn-in gagal, fallback ke video asli", ex)
+            Log.e("MainActivity", "Burn-in gagal", ex)
             false
         } finally {
             try {
@@ -908,7 +913,7 @@ class MainActivity : AppCompatActivity() {
             }
             try {
                 imageReader?.close()
-                decoderSurface?.release()
+                readerThread?.quitSafely()
                 extractor.release()
             } catch (_: Exception) {
             }
@@ -951,7 +956,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun rotateBitmapIfNeeded(src: Bitmap, rotation: Int): Bitmap {
         if (rotation == 0) return src
-        val matrix = android.graphics.Matrix().apply { postRotate(rotation.toFloat()) }
+        val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
     }
 
@@ -990,8 +995,8 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            val yuvImage = android.graphics.YuvImage(nv21, ImageFormat.NV21, w, h, null)
-            val out = java.io.ByteArrayOutputStream()
+            val yuvImage = YuvImage(nv21, ImageFormat.NV21, w, h, null)
+            val out = ByteArrayOutputStream()
             yuvImage.compressToJpeg(Rect(0, 0, w, h), 85, out)
             val bytes = out.toByteArray()
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
@@ -1005,7 +1010,6 @@ class MainActivity : AppCompatActivity() {
         val c = Canvas(bmp)
         val pad = (minOf(width, height) * 0.025f).coerceAtLeast(16f)
 
-        // Kotak peta + pin merah di pojok kiri bawah
         val mapSize = (minOf(width, height) * 0.22f).coerceIn(110f, 240f)
         val mapLeft = pad
         val mapTop = height - pad - mapSize
@@ -1025,7 +1029,6 @@ class MainActivity : AppCompatActivity() {
             c.drawRect(mapRect, mapPaint)
         }
 
-        // Pin merah di tengah peta
         val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EF4444") }
         val pinSize = (mapSize * 0.16f).coerceAtLeast(14f)
         c.drawRect(
@@ -1036,7 +1039,6 @@ class MainActivity : AppCompatActivity() {
             pinPaint
         )
 
-        // Blok teks timestamp di pojok kanan bawah
         val textSize = (minOf(width, height) * 0.025f).coerceIn(18f, 34f)
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
@@ -1048,7 +1050,7 @@ class MainActivity : AppCompatActivity() {
         val lines = getCurrentOverlayText().split("\n")
         val lineStep = textSize * 1.28f
         val blockH = lines.size * lineStep + pad
-        val bgRect = android.graphics.RectF(
+        val bgRect = RectF(
             width * 0.30f,
             height - pad - blockH,
             width - pad * 0.5f,
