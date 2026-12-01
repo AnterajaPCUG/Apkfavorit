@@ -8,7 +8,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageFormat
+import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -18,6 +22,13 @@ import android.hardware.camera2.CaptureRequest
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.Image
+import android.media.ImageReader
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
@@ -48,6 +59,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -111,6 +123,7 @@ class MainActivity : AppCompatActivity() {
     private var addressLine: String = "Jl. Raya Cikampek\nCikampek"
     private var fullNameLine: String = "Nama Lengkap Anda"
     private var lastMapKey: String = ""
+    @Volatile private var currentMapBitmap: Bitmap? = null
 
     private var useFakeTime: Boolean = false
     private var runManualClock: Boolean = true
@@ -551,7 +564,7 @@ class MainActivity : AppCompatActivity() {
 
         isBusyRecording = true
         try {
-            val outFile = File(cacheDir, "rec_${System.currentTimeMillis()}.mp4")
+            val outFile = File(cacheDir, "raw_rec_${System.currentTimeMillis()}.mp4")
             val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(this)
             } else {
@@ -608,45 +621,461 @@ class MainActivity : AppCompatActivity() {
         if (isBusyRecording) return
         isBusyRecording = true
         releaseRecorder(deleteFile = false)
-        val finished = currentVideoFile
+        val rawFile = currentVideoFile
         currentVideoFile = null
 
         runOnUiThread {
             btnProcessVideo.text = "Proses Video"
-            setStatus("Menyimpan video bersuara ke Galeri...")
+            btnProcessVideo.isEnabled = false
+            setStatus("Membakar timestamp + peta ke video & menjaga suara...")
         }
 
         if (isCameraOn) openCameraSession(recordingSurface = null)
 
-        if (finished != null && finished.exists() && finished.length() > 0L) {
+        if (rawFile != null && rawFile.exists() && rawFile.length() > 0L) {
             executor.execute {
+                val burnedFile = File(cacheDir, "burned_${System.currentTimeMillis()}.mp4")
                 try {
+                    val burnedOk = burnOverlayAndCopyAudio(rawFile, burnedFile)
+                    val finalSource = if (burnedOk && burnedFile.exists() && burnedFile.length() > 0L) {
+                        burnedFile
+                    } else {
+                        rawFile
+                    }
                     val name = "Timestamp_Video_${System.currentTimeMillis()}.mp4"
-                    saveFileToMediaStore(finished, name, "video/mp4", Environment.DIRECTORY_MOVIES, isVideo = true)
+                    saveFileToMediaStore(finalSource, name, "video/mp4", Environment.DIRECTORY_MOVIES, isVideo = true)
                     runOnUiThread {
                         Toast.makeText(this, "Video tersimpan: $name", Toast.LENGTH_SHORT).show()
-                        setStatus("Video bersuara tersimpan di Movies/TimestampCamera: $name")
+                        setStatus(
+                            if (burnedOk) "Video + timestamp + peta + suara tersimpan: $name"
+                            else "Video + suara tersimpan (tanpa burn-in): $name"
+                        )
                     }
                 } catch (ex: Exception) {
+                    Log.e("MainActivity", "Gagal memproses video", ex)
                     setStatus("Gagal menyimpan video: ${ex.message}")
                 } finally {
-                    finished.delete()
-                    isBusyRecording = false
+                    rawFile.delete()
+                    burnedFile.delete()
+                    runOnUiThread {
+                        btnProcessVideo.isEnabled = true
+                        isBusyRecording = false
+                    }
                 }
             }
         } else {
-            finished?.delete()
-            isBusyRecording = false
+            rawFile?.delete()
+            runOnUiThread {
+                btnProcessVideo.isEnabled = true
+                isBusyRecording = false
+            }
+        }
+    }
+        private fun burnOverlayAndCopyAudio(inputMp4: File, outputMp4: File): Boolean {
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        var encoder: MediaCodec? = null
+        var muxer: MediaMuxer? = null
+        var imageReader: ImageReader? = null
+        var decoderSurface: Surface? = null
+
+        return try {
+            extractor.setDataSource(inputMp4.absolutePath)
+
+            var videoTrackIdx = -1
+            var audioTrackIdx = -1
+            var videoFormat: MediaFormat? = null
+            var audioFormat: MediaFormat? = null
+
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/") && videoTrackIdx < 0) {
+                    videoTrackIdx = i
+                    videoFormat = fmt
+                } else if (mime.startsWith("audio/") && audioTrackIdx < 0) {
+                    audioTrackIdx = i
+                    audioFormat = fmt
+                }
+            }
+
+            val vFmt = videoFormat ?: return false
+            val vMime = vFmt.getString(MediaFormat.KEY_MIME) ?: "video/avc"
+            val srcW = vFmt.getInteger(MediaFormat.KEY_WIDTH)
+            val srcH = vFmt.getInteger(MediaFormat.KEY_HEIGHT)
+            val rotation = if (vFmt.containsKey(MediaFormat.KEY_ROTATION)) {
+                vFmt.getInteger(MediaFormat.KEY_ROTATION)
+            } else {
+                0
+            }
+            val outW = if (rotation == 90 || rotation == 270) srcH else srcW
+            val outH = if (rotation == 90 || rotation == 270) srcW else srcH
+
+            val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, 4_000_000)
+                setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            }
+
+            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
+                configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
+            val encoderInputSurface = encoder.createInputSurface()
+            encoder.start()
+
+            muxer = MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var muxVideoTrack = -1
+            var muxAudioTrack = -1
+            if (audioTrackIdx >= 0 && audioFormat != null) {
+                muxAudioTrack = muxer.addTrack(audioFormat)
+            }
+
+            imageReader = ImageReader.newInstance(srcW, srcH, ImageFormat.YUV_420_888, 2)
+            decoderSurface = Surface(SurfaceTexture(10).apply {
+                setDefaultBufferSize(srcW, srcH)
+            })
+
+            val readerThread = HandlerThread("BurnInReaderThread").apply { start() }
+            val readerHandler = Handler(readerThread.looper)
+
+            var latestBitmap: Bitmap? = null
+            val lock = Any()
+
+            imageReader.setOnImageAvailableListener({ reader ->
+                val img: Image? = reader.acquireLatestImage()
+                if (img != null) {
+                    val bmp = yuv420ToBitmap(img)
+                    img.close()
+                    if (bmp != null) {
+                        synchronized(lock) {
+                            latestBitmap?.recycle()
+                            latestBitmap = bmp
+                        }
+                    }
+                }
+            }, readerHandler)
+
+            decoder = MediaCodec.createDecoderByType(vMime)
+            val decOutputSurface = imageReader.surface
+            decoder.configure(vFmt, decOutputSurface, null, 0)
+            decoder.start()
+
+            extractor.selectTrack(videoTrackIdx)
+            val bufferInfo = MediaCodec.BufferInfo()
+            val encBufferInfo = MediaCodec.BufferInfo()
+            var inputDone = false
+            var decoderDone = false
+            var muxStarted = false
+
+            val overlayBitmap = buildOverlayBitmap(outW, outH)
+            val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+            while (!decoderDone) {
+                if (!inputDone) {
+                    val inIdx = decoder.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = decoder.getInputBuffer(inIdx)!!
+                        val sampleSize = extractor.readSampleData(inBuf, 0)
+                        if (sampleSize < 0) {
+                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            val pts = extractor.sampleTime
+                            decoder.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 10_000L)
+                if (outIdx >= 0) {
+                    val render = bufferInfo.size > 0
+                    decoder.releaseOutputBuffer(outIdx, render)
+
+                    if (render) {
+                        Thread.sleep(15L)
+                        var frameBmp: Bitmap?
+                        synchronized(lock) {
+                            frameBmp = latestBitmap
+                            latestBitmap = null
+                        }
+                        if (frameBmp != null) {
+                            val oriented = rotateBitmapIfNeeded(frameBmp, rotation)
+                            if (oriented !== frameBmp) frameBmp.recycle()
+
+                            val canvas = encoderInputSurface.lockCanvas(null)
+                            try {
+                                val scaled = Bitmap.createScaledBitmap(oriented, outW, outH, true)
+                                canvas.drawBitmap(scaled, 0f, 0f, drawPaint)
+                                if (scaled !== oriented) scaled.recycle()
+                                canvas.drawBitmap(overlayBitmap, 0f, 0f, drawPaint)
+                            } finally {
+                                encoderInputSurface.unlockCanvasAndPost(canvas)
+                                if (!oriented.isRecycled) oriented.recycle()
+                            }
+
+                            drainEncoder(
+                                encoder = encoder,
+                                muxer = muxer,
+                                encInfo = encBufferInfo,
+                                onTrackReady = { trackId ->
+                                    muxVideoTrack = trackId
+                                    if (!muxStarted) {
+                                        muxer.start()
+                                        muxStarted = true
+                                    }
+                                },
+                                getVideoTrack = { muxVideoTrack },
+                                isMuxStarted = { muxStarted },
+                                endOfStream = false
+                            )
+                        }
+                    }
+
+                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        decoderDone = true
+                    }
+                }
+            }
+
+            encoder.signalEndOfInputStream()
+            drainEncoder(
+                encoder = encoder,
+                muxer = muxer,
+                encInfo = encBufferInfo,
+                onTrackReady = { trackId ->
+                    muxVideoTrack = trackId
+                    if (!muxStarted) {
+                        muxer.start()
+                        muxStarted = true
+                    }
+                },
+                getVideoTrack = { muxVideoTrack },
+                isMuxStarted = { muxStarted },
+                endOfStream = true
+            )
+
+            // Salin trek audio mikrofon asli tanpa di-encode ulang agar suara utuh
+            if (audioTrackIdx >= 0 && muxStarted && muxAudioTrack >= 0) {
+                extractor.unselectTrack(videoTrackIdx)
+                extractor.selectTrack(audioTrackIdx)
+                extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                val audioBuf = ByteBuffer.allocate(256 * 1024)
+                val audioInfo = MediaCodec.BufferInfo()
+                while (true) {
+                    audioBuf.clear()
+                    val size = extractor.readSampleData(audioBuf, 0)
+                    if (size < 0) break
+                    audioInfo.offset = 0
+                    audioInfo.size = size
+                    audioInfo.presentationTimeUs = extractor.sampleTime
+                    audioInfo.flags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else {
+                        0
+                    }
+                    muxer.writeSampleData(muxAudioTrack, audioBuf, audioInfo)
+                    extractor.advance()
+                }
+            }
+
+            overlayBitmap.recycle()
+            synchronized(lock) {
+                latestBitmap?.recycle()
+                latestBitmap = null
+            }
+            readerThread.quitSafely()
+            true
+        } catch (ex: Exception) {
+            Log.e("MainActivity", "Burn-in gagal, fallback ke video asli", ex)
+            false
+        } finally {
+            try {
+                decoder?.stop()
+                decoder?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                encoder?.stop()
+                encoder?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                muxer?.stop()
+                muxer?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                imageReader?.close()
+                decoderSurface?.release()
+                extractor.release()
+            } catch (_: Exception) {
+            }
         }
     }
 
-    private fun saveCurrentSnapshotToGallery() {
+    private fun drainEncoder(
+        encoder: MediaCodec,
+        muxer: MediaMuxer,
+        encInfo: MediaCodec.BufferInfo,
+        onTrackReady: (Int) -> Unit,
+        getVideoTrack: () -> Int,
+        isMuxStarted: () -> Boolean,
+        endOfStream: Boolean
+    ) {
+        val timeoutUs = if (endOfStream) 10_000L else 2_000L
+        while (true) {
+            val idx = encoder.dequeueOutputBuffer(encInfo, timeoutUs)
+            if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                if (!endOfStream) break
+                Thread.sleep(5L)
+                continue
+            } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val trackId = muxer.addTrack(encoder.outputFormat)
+                onTrackReady(trackId)
+            } else if (idx >= 0) {
+                val outBuf = encoder.getOutputBuffer(idx)
+                if (outBuf != null && encInfo.size > 0 && isMuxStarted() && getVideoTrack() >= 0) {
+                    outBuf.position(encInfo.offset)
+                    outBuf.limit(encInfo.offset + encInfo.size)
+                    muxer.writeSampleData(getVideoTrack(), outBuf, encInfo)
+                }
+                encoder.releaseOutputBuffer(idx, false)
+                if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun rotateBitmapIfNeeded(src: Bitmap, rotation: Int): Bitmap {
+        if (rotation == 0) return src
+        val matrix = android.graphics.Matrix().apply { postRotate(rotation.toFloat()) }
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+    }
+
+    private fun yuv420ToBitmap(image: Image): Bitmap? {
+        return try {
+            val w = image.width
+            val h = image.height
+            val yPlane = image.planes[0]
+            val uPlane = image.planes[1]
+            val vPlane = image.planes[2]
+
+            val nv21 = ByteArray(w * h * 3 / 2)
+            var pos = 0
+            val yRowStride = yPlane.rowStride
+            val yPixelStride = yPlane.pixelStride
+            val yBuf = yPlane.buffer
+
+            for (row in 0 until h) {
+                for (col in 0 until w) {
+                    nv21[pos++] = yBuf.get(row * yRowStride + col * yPixelStride)
+                }
+            }
+
+            val uvRowStride = uPlane.rowStride
+            val uvPixelStride = uPlane.pixelStride
+            val uBuf = uPlane.buffer
+            val vBuf = vPlane.buffer
+            val uvH = h / 2
+            val uvW = w / 2
+
+            for (row in 0 until uvH) {
+                for (col in 0 until uvW) {
+                    val idx = row * uvRowStride + col * uvPixelStride
+                    nv21[pos++] = vBuf.get(idx)
+                    nv21[pos++] = uBuf.get(idx)
+                }
+            }
+
+            val yuvImage = android.graphics.YuvImage(nv21, ImageFormat.NV21, w, h, null)
+            val out = java.io.ByteArrayOutputStream()
+            yuvImage.compressToJpeg(Rect(0, 0, w, h), 85, out)
+            val bytes = out.toByteArray()
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun buildOverlayBitmap(width: Int, height: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val pad = (minOf(width, height) * 0.025f).coerceAtLeast(16f)
+
+        // Kotak peta + pin merah di pojok kiri bawah
+        val mapSize = (minOf(width, height) * 0.22f).coerceIn(110f, 240f)
+        val mapLeft = pad
+        val mapTop = height - pad - mapSize
+        val mapRect = Rect(
+            mapLeft.toInt(),
+            mapTop.toInt(),
+            (mapLeft + mapSize).toInt(),
+            (mapTop + mapSize).toInt()
+        )
+
+        val mapPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val tile = currentMapBitmap
+        if (tile != null && !tile.isRecycled) {
+            c.drawBitmap(tile, null, mapRect, mapPaint)
+        } else {
+            mapPaint.color = Color.parseColor("#E2E8F0")
+            c.drawRect(mapRect, mapPaint)
+        }
+
+        // Pin merah di tengah peta
+        val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EF4444") }
+        val pinSize = (mapSize * 0.16f).coerceAtLeast(14f)
+        c.drawRect(
+            mapRect.centerX() - pinSize / 2f,
+            mapRect.centerY() - pinSize / 2f,
+            mapRect.centerX() + pinSize / 2f,
+            mapRect.centerY() + pinSize / 2f,
+            pinPaint
+        )
+
+        // Blok teks timestamp di pojok kanan bawah
+        val textSize = (minOf(width, height) * 0.025f).coerceIn(18f, 34f)
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            this.textSize = textSize
+            textAlign = Paint.Align.RIGHT
+            setShadowLayer(4f, 1f, 1f, Color.BLACK)
+        }
+
+        val lines = getCurrentOverlayText().split("\n")
+        val lineStep = textSize * 1.28f
+        val blockH = lines.size * lineStep + pad
+        val bgRect = android.graphics.RectF(
+            width * 0.30f,
+            height - pad - blockH,
+            width - pad * 0.5f,
+            height - pad * 0.5f
+        )
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#990F172A") }
+        c.drawRoundRect(bgRect, 12f, 12f, bgPaint)
+
+        var y = height - pad - (lines.size - 1) * lineStep
+        val x = width - pad
+        for (line in lines) {
+            c.drawText(line, x, y, textPaint)
+            y += lineStep
+        }
+
+        return bmp
+    }
+        private fun saveCurrentSnapshotToGallery() {
         val bmp: Bitmap? = when {
             isCameraOn && cameraTextureView.isAvailable -> cameraTextureView.bitmap
             isGalleryOn && galleryImageView.drawable != null -> {
-                galleryImageView.isDrawingCacheEnabled = true
-                val b = Bitmap.createBitmap(galleryImageView.width.coerceAtLeast(1), galleryImageView.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-                val canvas = android.graphics.Canvas(b)
+                val b = Bitmap.createBitmap(
+                    galleryImageView.width.coerceAtLeast(1),
+                    galleryImageView.height.coerceAtLeast(1),
+                    Bitmap.Config.ARGB_8888
+                )
+                val canvas = Canvas(b)
                 galleryImageView.draw(canvas)
                 b
             }
@@ -723,7 +1152,8 @@ class MainActivity : AppCompatActivity() {
             sendBroadcast(Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(dest)))
         }
     }
-        private fun handlePickedGalleryUri(uri: Uri) {
+
+    private fun handlePickedGalleryUri(uri: Uri) {
         val mime = contentResolver.getType(uri).orEmpty().lowercase(Locale.ROOT)
         val raw = uri.toString().lowercase(Locale.ROOT)
         val isVid = mime.startsWith("video/") || raw.endsWith(".mp4") || raw.endsWith(".3gp") || raw.endsWith(".mkv")
@@ -795,7 +1225,7 @@ class MainActivity : AppCompatActivity() {
         return "$latFmt$latH ${lngFmt}${lngH} ±${accFmt}m"
     }
 
-    private fun updateGpsBadgeAndOverlay() {
+    private fun getCurrentOverlayText(): String {
         val lat = if (useFakeGps) fakeLat else realLat
         val lng = if (useFakeGps) fakeLng else realLng
         val alt = if (useFakeGps) fakeAlt else realAlt
@@ -808,7 +1238,13 @@ class MainActivity : AppCompatActivity() {
         val addrStr = addressLine.trim().ifEmpty { "-" }
         val nameStr = fullNameLine.trim().ifEmpty { "-" }
 
-        val fullOverlay = "$dtStr\n$coordStr\n$addrStr\n$altStr\n$spdStr\n$nameStr"
+        return "$dtStr\n$coordStr\n$addrStr\n$altStr\n$spdStr\n$nameStr"
+    }
+
+    private fun updateGpsBadgeAndOverlay() {
+        val lat = if (useFakeGps) fakeLat else realLat
+        val lng = if (useFakeGps) fakeLng else realLng
+        val fullOverlay = getCurrentOverlayText()
 
         runOnUiThread {
             if (useFakeGps) {
@@ -845,6 +1281,7 @@ class MainActivity : AppCompatActivity() {
                 if (conn.responseCode in 200..299) {
                     val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) }
                     if (bmp != null) {
+                        currentMapBitmap = bmp
                         runOnUiThread { ivMapTile.setImageBitmap(bmp) }
                     }
                 }
