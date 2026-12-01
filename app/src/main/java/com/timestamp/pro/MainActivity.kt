@@ -9,6 +9,10 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -111,6 +115,7 @@ class MainActivity : AppCompatActivity() {
     private var addressLine: String = "Jl. Raya Cikampek\nCikampek"
     private var fullNameLine: String = "Nama Lengkap Anda"
     private var lastMapKey: String = ""
+    @Volatile private var currentMapBitmap: Bitmap? = null
 
     private var useFakeTime: Boolean = false
     private var runManualClock: Boolean = true
@@ -263,7 +268,7 @@ class MainActivity : AppCompatActivity() {
             if (!isRecordingVideo) startVideoRecording() else stopVideoRecordingAndSave()
         }
     }
-    private fun startCameraThread() {
+        private fun startCameraThread() {
         if (cameraThread != null) return
         val th = HandlerThread("TimestampCameraThread").apply { start() }
         cameraThread = th
@@ -648,7 +653,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveCurrentSnapshotToGallery() {
-        val bmp: Bitmap? = when {
+        val rawBmp: Bitmap? = when {
             isCameraOn && cameraTextureView.isAvailable -> cameraTextureView.bitmap
             isGalleryOn && galleryImageView.drawable != null -> {
                 val w = galleryImageView.width.coerceAtLeast(1)
@@ -661,31 +666,106 @@ class MainActivity : AppCompatActivity() {
             else -> null
         }
 
-        if (bmp == null) {
+        if (rawBmp == null) {
             setStatus("Aktifkan Kamera atau pilih Foto Galeri dulu.")
             return
         }
 
+        val overlayLines = getCurrentOverlayText().split("\n")
+        val mapTileSnap = currentMapBitmap?.let {
+            if (!it.isRecycled) it.copy(Bitmap.Config.ARGB_8888, false) else null
+        }
+
         executor.execute {
+            val stampedBmp = drawTimestampOverlayOnPhoto(rawBmp, mapTileSnap, overlayLines)
             val tmpFile = File(cacheDir, "snap_${System.currentTimeMillis()}.jpg")
             try {
                 FileOutputStream(tmpFile).use { fos ->
-                    bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos)
+                    stampedBmp.compress(Bitmap.CompressFormat.JPEG, 92, fos)
                     fos.flush()
                 }
                 val fileName = "Timestamp_Foto_${System.currentTimeMillis()}.jpg"
                 saveFileToMediaStore(tmpFile, fileName, "image/jpeg", Environment.DIRECTORY_PICTURES, isVideo = false)
                 runOnUiThread {
-                    Toast.makeText(this, "Foto tersimpan: $fileName", Toast.LENGTH_SHORT).show()
-                    setStatus("Foto tersimpan di Pictures/TimestampCamera: $fileName")
+                    Toast.makeText(this, "Foto + timestamp tersimpan: $fileName", Toast.LENGTH_SHORT).show()
+                    setStatus("Foto + timestamp tersimpan di Pictures/TimestampCamera: $fileName")
                 }
             } catch (ex: Exception) {
                 setStatus("Gagal menyimpan foto: ${ex.message}")
             } finally {
                 tmpFile.delete()
-                if (!bmp.isRecycled) bmp.recycle()
+                if (stampedBmp !== rawBmp && !stampedBmp.isRecycled) stampedBmp.recycle()
+                if (!rawBmp.isRecycled) rawBmp.recycle()
+                if (mapTileSnap != null && !mapTileSnap.isRecycled) mapTileSnap.recycle()
             }
         }
+    }
+
+    private fun drawTimestampOverlayOnPhoto(
+        source: Bitmap,
+        mapTile: Bitmap?,
+        lines: List<String>
+    ): Bitmap {
+        val out = source.copy(Bitmap.Config.ARGB_8888, true)
+        val canvas = Canvas(out)
+        val w = out.width.toFloat()
+        val h = out.height.toFloat()
+        val minDim = minOf(w, h)
+        val pad = (minDim * 0.03f).coerceAtLeast(18f)
+
+        // Peta + pin merah di kiri bawah
+        val mapSize = (minDim * 0.24f).coerceIn(110f, 260f)
+        val mapLeft = pad
+        val mapTop = h - pad - mapSize
+        val mapRect = Rect(
+            mapLeft.toInt(),
+            mapTop.toInt(),
+            (mapLeft + mapSize).toInt(),
+            (mapTop + mapSize).toInt()
+        )
+        val mapPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        if (mapTile != null && !mapTile.isRecycled) {
+            canvas.drawBitmap(mapTile, null, mapRect, mapPaint)
+        } else {
+            mapPaint.color = Color.parseColor("#E2E8F0")
+            canvas.drawRect(mapRect, mapPaint)
+        }
+        val pinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EF4444") }
+        val pinSize = (mapSize * 0.16f).coerceAtLeast(14f)
+        canvas.drawRect(
+            mapRect.centerX() - pinSize / 2f,
+            mapRect.centerY() - pinSize / 2f,
+            mapRect.centerX() + pinSize / 2f,
+            mapRect.centerY() + pinSize / 2f,
+            pinPaint
+        )
+
+        // Blok teks timestamp di kanan bawah
+        val textSize = (minDim * 0.028f).coerceIn(18f, 36f)
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            this.textSize = textSize
+            textAlign = Paint.Align.RIGHT
+            setShadowLayer(4f, 1f, 1f, Color.BLACK)
+        }
+        val lineStep = textSize * 1.28f
+        val blockH = lines.size * lineStep + pad * 0.8f
+        val bgRect = RectF(
+            w * 0.28f,
+            h - pad - blockH,
+            w - pad * 0.5f,
+            h - pad * 0.5f
+        )
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#990F172A") }
+        canvas.drawRoundRect(bgRect, 12f, 12f, bgPaint)
+
+        var y = h - pad - (lines.size - 1) * lineStep
+        val x = w - pad
+        for (line in lines) {
+            canvas.drawText(line, x, y, textPaint)
+            y += lineStep
+        }
+        return out
     }
 
     private fun saveFileToMediaStore(
@@ -731,7 +811,7 @@ class MainActivity : AppCompatActivity() {
             sendBroadcast(Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(dest)))
         }
     }
-        private fun handlePickedGalleryUri(uri: Uri) {
+       private fun handlePickedGalleryUri(uri: Uri) {
         val mime = contentResolver.getType(uri).orEmpty().lowercase(Locale.ROOT)
         val raw = uri.toString().lowercase(Locale.ROOT)
         val isVid = mime.startsWith("video/") || raw.endsWith(".mp4") || raw.endsWith(".3gp") || raw.endsWith(".mkv")
@@ -803,7 +883,7 @@ class MainActivity : AppCompatActivity() {
         return "$latFmt$latH ${lngFmt}${lngH} ±${accFmt}m"
     }
 
-    private fun updateGpsBadgeAndOverlay() {
+    private fun getCurrentOverlayText(): String {
         val lat = if (useFakeGps) fakeLat else realLat
         val lng = if (useFakeGps) fakeLng else realLng
         val alt = if (useFakeGps) fakeAlt else realAlt
@@ -816,7 +896,13 @@ class MainActivity : AppCompatActivity() {
         val addrStr = addressLine.trim().ifEmpty { "-" }
         val nameStr = fullNameLine.trim().ifEmpty { "-" }
 
-        val fullOverlay = "$dtStr\n$coordStr\n$addrStr\n$altStr\n$spdStr\n$nameStr"
+        return "$dtStr\n$coordStr\n$addrStr\n$altStr\n$spdStr\n$nameStr"
+    }
+
+    private fun updateGpsBadgeAndOverlay() {
+        val lat = if (useFakeGps) fakeLat else realLat
+        val lng = if (useFakeGps) fakeLng else realLng
+        val fullOverlay = getCurrentOverlayText()
 
         runOnUiThread {
             if (useFakeGps) {
@@ -853,6 +939,7 @@ class MainActivity : AppCompatActivity() {
                 if (conn.responseCode in 200..299) {
                     val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) }
                     if (bmp != null) {
+                        currentMapBitmap = bmp
                         runOnUiThread { ivMapTile.setImageBitmap(bmp) }
                     }
                 }
